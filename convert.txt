@@ -1,0 +1,23 @@
+Add-Type -AssemblyName System.Drawing
+
+# Detecta automáticamente la ruta real de tu Escritorio (incluso con OneDrive)
+$desktopPath = [Environment]::GetFolderPath("Desktop")
+if (-not (Test-Path $desktopPath)) { $desktopPath = "C:\Users\bercu" }
+
+$pngPath = "$env:USERPROFILE\Downloads\wakup.png"
+$icoPath = Join-Path -Path $desktopPath -ChildPath "wakup.ico"
+
+if (Test-Path $pngPath) {
+    $bmp = [System.Drawing.Bitmap]::FromFile($pngPath)
+    $hIcon = $bmp.GetHicon()
+    $icon = [System.Drawing.Icon]::FromHandle($hIcon)
+    
+    $fileStream = New-Object System.IO.FileStream($icoPath, [System.IO.FileMode]::Create)
+    $icon.Save($fileStream)
+    $fileStream.Close()
+    $bmp.Dispose()
+    
+    Write-Host "¡Icono creado con éxito en: $icoPath!" -ForegroundColor Green
+} else {
+    Write-Host "No se encontró el archivo wakup.png en Descargas." -ForegroundColor Red
+}
