@@ -161,15 +161,19 @@ def wake_on_lan(
 	mac_address: str,
 	broadcast_address: str = DEFAULT_BROADCAST_ADDRESS,
 	port: int = DEFAULT_PORT,
+	interface_ip: str | None = None,
 ) -> None:
-	"""Envia el paquete Wake-on-LAN por broadcast UDP."""
+	"""Envia el paquete Wake-on-LAN por broadcast UDP, opcionalmente ligado a una interfaz."""
 	valid_broadcast = validate_ip_address(broadcast_address, "Direccion broadcast")
 	valid_port = validate_port(port)
+	valid_iface = validate_ip_address(interface_ip, "Interfaz origen") if interface_ip else None
 	magic_packet = build_magic_packet(mac_address)
 
 	with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 		sock.settimeout(5)
 		sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+		if valid_iface:
+			sock.bind((valid_iface, 0))
 		sock.sendto(magic_packet, (valid_broadcast, valid_port))
 
 
@@ -252,13 +256,14 @@ def parse_arp_output(output: str) -> list[dict[str, str]]:
 def scan_arp_table() -> tuple[list[dict[str, str]], str | None]:
 	"""Ejecuta `arp -a` y devuelve las entradas encontradas o un mensaje de error."""
 	arp_exe = _get_windows_system_exe("arp.exe") if sys.platform == "win32" else "arp"
+	arp_encoding = "oem" if sys.platform == "win32" else "utf-8"
 	try:
 		result = subprocess.run(
 			[arp_exe, "-a"],
 			stdout=subprocess.PIPE,
 			stderr=subprocess.PIPE,
 			text=True,
-			encoding="utf-8",
+			encoding=arp_encoding,
 			errors="replace",
 			check=False,
 			timeout=10,
@@ -290,6 +295,7 @@ class WakeOnLanApp:
 		self.check_ping_var = tk.BooleanVar(value=True)
 		self.auto_subnet_var = tk.BooleanVar(value=True)
 		self.hide_multicast_var = tk.BooleanVar(value=True)
+		self.interface_var = tk.StringVar(value="Auto")
 		self.profile_var = tk.StringVar(value="")
 		self.status_var = tk.StringVar(value="Listo. Usa los valores por defecto o selecciona un perfil / equipo ARP.")
 
@@ -348,8 +354,14 @@ class WakeOnLanApp:
 			row=2, column=1, sticky=tk.W, padx=(0, 12), pady=4
 		)
 
+		ttk.Label(params_frame, text="Interfaz origen:").grid(row=2, column=2, sticky=tk.W, padx=(0, 6), pady=4)
+		self.interface_combo = ttk.Combobox(
+			params_frame, textvariable=self.interface_var, values=["Auto"], state="readonly"
+		)
+		self.interface_combo.grid(row=2, column=3, sticky=tk.EW, pady=4)
+
 		checks_box = ttk.Frame(params_frame)
-		checks_box.grid(row=2, column=2, columnspan=2, sticky=tk.W, pady=4)
+		checks_box.grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=4)
 		ttk.Checkbutton(
 			checks_box,
 			text="Comprobar Ping",
@@ -362,10 +374,17 @@ class WakeOnLanApp:
 		).pack(side=tk.LEFT)
 
 		btn_frame = ttk.Frame(params_frame)
-		btn_frame.grid(row=3, column=0, columnspan=4, sticky=tk.EW, pady=(8, 0))
+		btn_frame.grid(row=4, column=0, columnspan=4, sticky=tk.EW, pady=(8, 0))
 
 		self.send_btn = ttk.Button(btn_frame, text="Enviar Wake-on-LAN", command=self.send_wol_async)
 		self.send_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+		self.omv_btn = ttk.Button(
+			btn_frame,
+			text="Encender OpenMediaVault",
+			command=self.wake_openmediavault_async,
+		)
+		self.omv_btn.pack(side=tk.LEFT, padx=(0, 8))
 
 		ttk.Button(btn_frame, text="Restaurar valores por defecto", command=self.reset_defaults).pack(
 			side=tk.LEFT, padx=(0, 8)
@@ -417,7 +436,16 @@ class WakeOnLanApp:
 		# Barra de estado / registro
 		status_frame = ttk.LabelFrame(main_frame, text="Estado", padding=8)
 		status_frame.pack(fill=tk.X)
-		ttk.Label(status_frame, textvariable=self.status_var, wraplength=740).pack(anchor=tk.W)
+		self.status_label = tk.Label(
+			status_frame,
+			textvariable=self.status_var,
+			wraplength=740,
+			justify=tk.LEFT,
+			anchor=tk.W,
+			font=("Segoe UI", 9, "bold"),
+			fg="#1f2937",
+		)
+		self.status_label.pack(fill=tk.X, anchor=tk.W)
 
 	def _refresh_profile_combo(self) -> None:
 		names = [p["name"] for p in self._profiles]
@@ -576,6 +604,7 @@ class WakeOnLanApp:
 			self.status_var.set(error)
 			return
 		self._arp_entries = entries
+		self._update_interfaces_combo()
 		self._render_arp_table()
 
 	def ping_sweep_async(self) -> None:
@@ -615,10 +644,40 @@ class WakeOnLanApp:
 			self.status_var.set(f"Barrido en {subnet_label} ({alive_count} activos), pero fallo arp -a: {error}")
 			return
 		self._arp_entries = entries
+		self._update_interfaces_combo()
 		self._render_arp_table()
 		self.status_var.set(
 			f"Barrido {subnet_label}: {alive_count} equipo(s) respondieron al ping. Tabla ARP actualizada."
 		)
+
+	def _update_interfaces_combo(self) -> None:
+		ifaces = sorted(
+			{e["interface"] for e in self._arp_entries if e.get("interface") and e["interface"] != "-"}
+		)
+		values = ["Auto"] + ifaces
+		self.interface_combo["values"] = values
+		if self.interface_var.get() not in values:
+			self.interface_var.set("Auto")
+
+	def _resolve_interface_for_target(self, target_ip: str) -> str | None:
+		selected = self.interface_var.get()
+		if selected and selected != "Auto":
+			return selected
+		if not target_ip:
+			return None
+		try:
+			target_net = ipaddress.IPv4Network(f"{target_ip}/24", strict=False)
+		except ValueError:
+			return None
+		for entry in self._arp_entries:
+			iface = entry.get("interface", "")
+			if iface and iface != "-":
+				try:
+					if ipaddress.ip_address(iface) in target_net:
+						return iface
+				except ValueError:
+					continue
+		return None
 
 	def apply_selected_arp(self) -> None:
 		"""Rellena MAC, IP de ping y opcionalmente broadcast de subred desde la fila ARP."""
@@ -639,6 +698,29 @@ class WakeOnLanApp:
 				pass
 		self.status_var.set(f"Parametros cargados desde ARP: MAC {mac_str} | IP {ip_str}")
 
+	def wake_openmediavault_async(self) -> None:
+		"""Carga los parametros de OpenMediaVault (15s de espera por defecto) y envia WoL."""
+		omv_profile = next(
+			(p for p in self._profiles if p.get("name", "").strip().lower() == "openmediavault"),
+			None,
+		)
+		if omv_profile:
+			self.profile_var.set(omv_profile["name"])
+			self.mac_var.set(str(omv_profile.get("mac", DEFAULT_MAC_ADDRESS)))
+			self.broadcast_var.set(str(omv_profile.get("broadcast", DEFAULT_BROADCAST_ADDRESS)))
+			self.port_var.set(str(omv_profile.get("port", DEFAULT_PORT)))
+			self.ping_ip_var.set(str(omv_profile.get("ping_ip", DEFAULT_PING_ADDRESS)))
+			self.wait_var.set(str(omv_profile.get("wait_seconds", 15)))
+			self.check_ping_var.set(True)
+		else:
+			self.mac_var.set(DEFAULT_MAC_ADDRESS)
+			self.broadcast_var.set(DEFAULT_BROADCAST_ADDRESS)
+			self.port_var.set(str(DEFAULT_PORT))
+			self.ping_ip_var.set(DEFAULT_PING_ADDRESS)
+			self.wait_var.set("15")
+			self.check_ping_var.set(True)
+		self.send_wol_async()
+
 	def send_wol_async(self) -> None:
 		"""Valida entradas, envia el paquete magico y opcionalmente comprueba ping."""
 		try:
@@ -653,52 +735,81 @@ class WakeOnLanApp:
 			messagebox.showerror("Parametro invalido", str(exc))
 			return
 
+		iface_ip = self._resolve_interface_for_target(ping_ip or broadcast)
 		self.send_btn.config(state=tk.DISABLED)
-		self.status_var.set(f"Enviando Magic Packet a {mac} ({broadcast}:{port})...")
+		self.omv_btn.config(state=tk.DISABLED)
+		iface_info = f" desde {iface_ip}" if iface_ip else ""
+		self.status_label.config(fg="#1f2937")
+		self.status_var.set(f"Enviando Magic Packet a {mac} ({broadcast}:{port}{iface_info})...")
 
 		def worker() -> None:
 			try:
-				wake_on_lan(mac, broadcast, port)
-			except OSError as exc:
-				self.root.after(0, lambda: self._on_wol_error(f"Error de red al enviar paquete: {exc}"))
-				return
+				try:
+					wake_on_lan(mac, broadcast, port, interface_ip=iface_ip)
+					# Si se usa broadcast global 255.255.255.255 con IP de ping conocida,
+					# enviamos tambien al broadcast dirigido de esa subred /24.
+					if broadcast == "255.255.255.255" and ping_ip:
+						subnet_bcast = compute_subnet_broadcast(ping_ip, 24)
+						if subnet_bcast != broadcast:
+							wake_on_lan(mac, subnet_bcast, port, interface_ip=iface_ip)
+				except OSError as exc:
+					err_msg = f"ERROR: No se pudo enviar el Wake-on-LAN: {exc}"
+					self.root.after(0, lambda m=err_msg: self._on_wol_error(m))
+					return
 
-			if not do_ping:
+				if not do_ping:
+					ok_msg = f"OK: Wake-on-LAN enviado correctamente a {mac} por {broadcast}:{port}{iface_info}."
+					self.root.after(0, lambda m=ok_msg: self._on_wol_complete(m, True, True))
+					return
+
+				for remaining in range(wait_s, 0, -1):
+					self.root.after(
+						0,
+						lambda r=remaining: self.status_var.set(
+							f"OK: Wake-on-LAN enviado a {mac}{iface_info}. Comprobando ping a {ping_ip} en {r}s..."
+						),
+					)
+					time.sleep(1)
+
 				self.root.after(
 					0,
-					lambda: self._on_wol_complete(
-						f"Paquete Wake-on-LAN enviado a {mac} por {broadcast}:{port}."
-					),
+					lambda: self.status_var.set(f"Haciendo ping a {ping_ip}..."),
 				)
-				return
-
-			self.root.after(
-				0,
-				lambda: self.status_var.set(
-					f"Paquete enviado a {mac}. Esperando {wait_s}s para hacer ping a {ping_ip}..."
-				),
-			)
-			time.sleep(wait_s)
-			alive = check_ping(ping_ip)
-			if alive:
-				msg = f"Paquete enviado a {mac}. La PC {ping_ip} responde al ping y parece encendida."
-			else:
-				msg = (
-					f"Paquete enviado a {mac}. La PC {ping_ip} no respondio al ping "
-					"(puede estar apagada o bloquear ICMP)."
-				)
-			self.root.after(0, lambda: self._on_wol_complete(msg))
+				alive = check_ping(ping_ip)
+				if alive:
+					msg = (
+						f"EXITO: Wake-on-LAN enviado a {mac} y la PC {ping_ip} "
+						f"respondio al ping tras {wait_s}s (PC encendida)."
+					)
+				else:
+					msg = (
+						f"WAKE-UP ENVIADO SIN PING: El paquete se envio bien a {mac}, "
+						f"pero {ping_ip} no respondio tras {wait_s}s (puede seguir arrancando, estar apagada o bloquear ICMP)."
+					)
+				self.root.after(0, lambda m=msg, a=alive: self._on_wol_complete(m, a, True))
+			except Exception as exc:
+				err_msg = f"ERROR inesperado: {exc}"
+				self.root.after(0, lambda m=err_msg: self._on_wol_error(m))
 
 		threading.Thread(target=worker, daemon=True).start()
 
 	def _on_wol_error(self, message: str) -> None:
 		self.send_btn.config(state=tk.NORMAL)
+		self.omv_btn.config(state=tk.NORMAL)
+		self.status_label.config(fg="#b91c1c")
 		self.status_var.set(message)
 		messagebox.showerror("Error Wake-on-LAN", message)
 
-	def _on_wol_complete(self, message: str) -> None:
+	def _on_wol_complete(self, message: str, success: bool = True, show_popup: bool = False) -> None:
 		self.send_btn.config(state=tk.NORMAL)
+		self.omv_btn.config(state=tk.NORMAL)
+		self.status_label.config(fg="#1b7f37" if success else "#b45309")
 		self.status_var.set(message)
+		if show_popup:
+			if success:
+				messagebox.showinfo("Confirmacion Wake-on-LAN", message)
+			else:
+				messagebox.showwarning("Confirmacion Wake-on-LAN", message)
 
 
 def run_cli() -> None:
