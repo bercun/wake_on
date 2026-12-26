@@ -1,0 +1,2 @@
+# Este proyecto utiliza unicamente modulos de la biblioteca estandar de Python
+# (re, socket, subprocess, sys, time) y no requiere librerias externas.
